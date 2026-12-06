@@ -6,13 +6,14 @@ import (
 	"sort"
 	"strings"
 	"sync"
+	"time"
 )
 
 // Todo is a user's to-do item.
 type Todo struct {
-	ID          int
-	Name        string
-	IsCompleted bool
+	ID          int    `json:"id"`
+	Name        string `json:"name"`
+	IsCompleted bool   `json:"completed"`
 }
 
 // TaskManager owns all application data: to-dos, analyses and the worker pool.
@@ -31,14 +32,16 @@ type TaskManager struct {
 	nextTodoID     int
 	nextAnalysisID int
 	processor      Processor
-	pool           *workerPool // nil until StartWorkers is called
+	processTimeout time.Duration // default processing deadline of new analyses
+	pool           *workerPool   // nil until StartWorkers is called
 }
 
 func NewTaskManager() *TaskManager {
 	return &TaskManager{
-		todos:     make(map[int]*Todo),
-		analyses:  make(map[int]*AnalysisTask),
-		processor: ProgressProcessor{},
+		todos:          make(map[int]*Todo),
+		analyses:       make(map[int]*AnalysisTask),
+		processor:      ProgressProcessor{},
+		processTimeout: DefaultProcessTimeout,
 	}
 }
 

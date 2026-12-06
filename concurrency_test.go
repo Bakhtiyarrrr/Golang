@@ -1,6 +1,7 @@
 package main
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"sync"
@@ -34,7 +35,8 @@ func newBlockingProcessor() *blockingProcessor {
 	}
 }
 
-func (b *blockingProcessor) Process(input []Todo) (Statistics, error) {
+// Process blocks until release is closed or ctx is done (cancellation / timeout).
+func (b *blockingProcessor) Process(ctx context.Context, input []Todo) (Statistics, error) {
 	n := b.active.Add(1)
 	for {
 		old := b.maxActive.Load()
@@ -43,14 +45,18 @@ func (b *blockingProcessor) Process(input []Todo) (Statistics, error) {
 		}
 	}
 	b.started <- struct{}{}
-	<-b.release
-	b.active.Add(-1)
-	return calculateStatistics(input), nil
+	defer b.active.Add(-1)
+	select {
+	case <-b.release:
+		return calculateStatistics(input), nil
+	case <-ctx.Done():
+		return Statistics{}, ctx.Err()
+	}
 }
 
 type failingProcessor struct{}
 
-func (failingProcessor) Process([]Todo) (Statistics, error) {
+func (failingProcessor) Process(context.Context, []Todo) (Statistics, error) {
 	return Statistics{}, errors.New("analyzer crashed")
 }
 

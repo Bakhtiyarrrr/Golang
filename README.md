@@ -1,136 +1,235 @@
-# SIS Checkpoint 2 — Smart To-Do List Progress Analyzer (concurrent)
+# SIS Checkpoint 3 — Smart To-Do List Progress Analyzer (HTTP API)
 
-An in-memory Go console application. It manages a to-do list and creates **analysis tasks** that calculate progress. `Todo` is a user's to-do item; `AnalysisTask` is the SIS unit of work: its own ID, an input snapshot of the to-do list, a status and a calculated result.
+An in-memory Go application that calculates progress statistics for to-do lists. `Todo` is a to-do item. `AnalysisTask` is the SIS unit of work. It has its own ID, an input snapshot of a to-do list, a status and a calculated result.
 
-Checkpoint 2 keeps all Checkpoint 1 behaviour and adds **asynchronous processing**: analyses are submitted to a **bounded queue** and processed by a **fixed pool of worker goroutines**.
+| Checkpoint | What it added |
+|---|---|
+| 1 | synchronous, in-memory domain logic: to-dos, analyses, validation, unit tests |
+| 2 | bounded queue + fixed worker pool, `sync.RWMutex`, concurrency tests |
+| **3** | **HTTP API (`net/http`), context cancellation and timeouts, graceful shutdown, integration tests** |
 
-## Run
+All Checkpoint 1 and 2 behaviour is kept. The console menu still works (`go run .`).
+
+## Build and run
+
+Requires Go 1.22+ (the API uses method and path patterns of `http.ServeMux`, for example `GET /tasks/{id}`).
 
 ```bash
-go run .               # console menu
-go test ./...          # all tests (Checkpoint 1 + concurrency)
-go test -race ./...    # same tests with the race detector
-gofmt -l .             # must print nothing
-go vet ./...
+go build -o sis .            # build (sis.exe on Windows)
+
+go run . serve               # HTTP API on :8080
+go run .                     # console menu (Checkpoints 1–2)
 ```
 
-> On Windows the race detector needs cgo and a C compiler (gcc, e.g. from MSYS2/MinGW).
+Flags of `serve`:
 
-Menu: add / list / complete / rename / delete / find to-dos, **7** show live statistics and submit an analysis to the workers, **8** analysis history (shows current states), **9** wait for an analysis result, **0** exit (stops the workers after all accepted analyses are finished).
+| Flag | Default | Meaning |
+|---|---|---|
+| `-addr` | `:8080` | listen address |
+| `-workers` | `3` | number of worker goroutines (≥ 2) |
+| `-queue` | `10` | capacity of the bounded task queue |
+| `-task-timeout` | `5s` | default processing timeout per task |
+| `-shutdown-timeout` | `10s` | maximum time for graceful shutdown |
+| `-step-delay` | `0` | simulated work per to-do item. Makes processing slow enough to try timeouts, cancellation and shutdown by hand |
+
+Example for a demo: `go run . serve -step-delay 300ms -task-timeout 3s`. Stop the server with **Ctrl+C**.
+
+## HTTP API
+
+All bodies are JSON. Errors always look like `{"error": "message"}`.
+
+| Method and path | Purpose | Success | Errors |
+|---|---|---|---|
+| `POST /tasks` | create an analysis and put it into the worker queue | `202` | `400` invalid input / malformed JSON, `413` body > 1 MiB, `503` queue full or shutting down |
+| `GET /tasks/{id}` | current state and result | `200` | `400` bad id or `wait`, `404` not found |
+| `GET /tasks/{id}?wait=2s` | long poll: waits up to `wait` (max 30s) until the task is final, then returns the current state | `200` | same as above |
+| `GET /tasks` | all analyses | `200` | |
+| `POST /tasks/{id}/cancel` | cancel an analysis | `200` canceled at once, `202` cancellation sent to a running task | `404`, `409` already final |
+| `POST /todos` | add a to-do to the saved list | `201` | `400` |
+| `GET /todos` | saved to-do list | `200` | |
+| `POST /todos/{id}/complete` | mark a saved to-do completed | `200` | `404`, `409` already completed |
+| `GET /health` | liveness | `200` | `503` while shutting down |
+
+### Create a task
+
+```bash
+curl -i -X POST localhost:8080/tasks \
+  -d '{"todos":[{"name":"Study Go","completed":true},{"name":"Write tests"}],"timeout_ms":3000}'
+```
+
+```http
+HTTP/1.1 202 Accepted
+Content-Type: application/json
+Location: /tasks/1
+
+{"id":1,"status":"Queued","items":2,"timeout_ms":3000}
+```
+
+- `todos` is the analysis input. It must be a non-empty array, and every `name` must be non-empty after trimming. At most 10000 items.
+- If `todos` is **omitted** (`{}`), the analysis uses a snapshot of the saved list from `POST /todos`. This is the Checkpoint 1 behaviour.
+- `timeout_ms` is optional. `0` or omitted means the server default. The maximum is 60000.
+- Unknown fields, wrong types, an empty body or several JSON values return `400`.
+
+The response comes back **immediately**. The task is processed later by a worker.
+
+### Get a task
+
+```bash
+curl localhost:8080/tasks/1
+# {"id":1,"status":"Processing","items":2,"timeout_ms":3000}
+
+curl "localhost:8080/tasks/1?wait=5s"
+# {"id":1,"status":"Completed","items":2,"timeout_ms":3000,
+#  "result":{"total":2,"completed":1,"not_completed":1,"completion_rate":50}}
+```
+
+Other final states:
+
+```json
+{"id":2,"status":"TimedOut","items":4,"timeout_ms":500,"error":"processing timed out after 500ms"}
+{"id":3,"status":"Canceled","items":4,"timeout_ms":3000,"error":"canceled during processing: canceled by user"}
+{"id":4,"status":"Failed","items":1,"timeout_ms":5000,"error":"..."}
+```
+
+### Errors
+
+```bash
+curl -i -X POST localhost:8080/tasks -d '{"todos": ['
+# HTTP/1.1 400 Bad Request   {"error":"malformed JSON: unexpected EOF"}
+
+curl -i localhost:8080/tasks/42
+# HTTP/1.1 404 Not Found     {"error":"analysis with ID 42 not found"}
+
+# queue full
+# HTTP/1.1 503 Service Unavailable   Retry-After: 1   {"error":"task queue is full, try again later"}
+```
+
+> **Windows PowerShell:** use `curl.exe` (not the `curl` alias), or
+> `Invoke-RestMethod -Method Post -Uri http://localhost:8080/tasks -ContentType 'application/json' -Body '{"todos":[{"name":"A"}]}'`.
 
 ## Project structure
 
 | File | Contents |
 |---|---|
-| `todo.go` | `Todo`, `TaskManager`, to-do operations (create, validate, update, delete, list) |
-| `analysis.go` | `AnalysisTask`, lifecycle states, `Processor`, create / submit / process / wait / get |
-| `worker.go` | bounded queue, worker pool, `StartWorkers`, `Shutdown` |
-| `cli.go`, `main.go` | console menu |
+| `todo.go` | `Todo`, `TaskManager`, to-do operations |
+| `analysis.go` | `AnalysisTask`, lifecycle states, `Processor`, create / submit / process / cancel / wait |
+| `worker.go` | bounded queue, worker pool, pool context, `Shutdown` / `ShutdownContext` |
+| `server.go` | HTTP handlers, JSON handling, `runServer` (server lifecycle and graceful shutdown) |
+| `main.go` | `serve` command (flags, signals) and the console menu |
+| `cli.go` | console menu |
 | `main_test.go` | Checkpoint 1 tests |
 | `concurrency_test.go` | Checkpoint 2 tests |
+| `http_test.go` | Checkpoint 3: HTTP API tests |
+| `lifecycle_test.go` | Checkpoint 3: cancellation, timeouts, graceful shutdown |
 
-## Domain rules (from Checkpoint 1)
-
-- A to-do needs a non-empty name (whitespace is trimmed).
-- Every to-do and analysis has a unique ID; IDs are never reused.
-- Completing an already completed to-do, or finding / updating / deleting a missing one, returns an error.
-- Analysis input is a **snapshot** of the to-do list at creation time. An empty list cannot be analyzed.
-- A result contains total, completed, not completed and completion percentage, and is stored in its own analysis.
-
-## Architecture
+## How the HTTP API uses the worker pool
 
 ```text
- CLI / caller                          worker pool (3 goroutines)
- ───────────                          ──────────────────────────
- CreateAnalysis ─► Pending
- SubmitAnalysis ─► Queued ─► [ jobs: chan int, capacity 10 ] ─► worker 1 ┐
-        │  returns at once                                   ─► worker 2 ├─► claim → Process → finish
-        ▼                                                    ─► worker 3 ┘        │
- GetAnalysis / ListAnalyses / WaitAnalysis  ◄──── TaskManager (maps, guarded by sync.RWMutex) ◄┘
+ HTTP client                 handler (server.go)                  worker pool (worker.go)
+ ───────────                 ───────────────────                  ───────────────────────
+ POST /tasks ──► decode + validate JSON
+                 SubmitNewAnalysis ── one m.mu critical section ──┐
+                   • check input                                  │
+                   • trySubmit(id) into jobs (non-blocking) ──────┼─► [ jobs chan int, cap N ] ─► worker 1..K
+                   • store task as Queued                         │                               │ claim: Queued → Processing
+ ◄── 202 {id, "Queued"}  (returns at once, no processing) ◄───────┘                               │ Process(ctx, snapshot) (no lock)
+                                                                                                  │ finish: Completed / Failed /
+ GET /tasks/{id} ──► GetAnalysis (RLock, copy) ◄──────────── TaskManager maps (sync.RWMutex) ◄────┘         TimedOut / Canceled
 ```
 
-### How a task is submitted
-
-1. `CreateAnalysis()` stores a new analysis in state `Pending`.
-2. `SubmitAnalysis(id)` checks the state, puts the **ID** into the queue with a non-blocking send and sets `Queued`. It returns **immediately**; it does not wait for processing.
-3. A worker takes the ID, switches the analysis to `Processing`, calculates the statistics, stores the result and sets `Completed` (or `Failed`).
-4. `WaitAnalysis(id)` blocks until the analysis is finished (each analysis has a `done` channel that is closed once when it finishes). `GetAnalysis` / `ListAnalyses` never wait: they show the current state.
-
-### Worker pool
-
-- **Worker count:** `DefaultWorkers = 3` (any fixed number ≥ 2 can be passed to `StartWorkers`).
-- Workers are started once and live until shutdown; each one runs `for id := range jobs`, so it handles many analyses.
-- Completion order is not guaranteed and nothing depends on it.
-
-### Bounded queue and full-queue behaviour
-
-- **Queue:** `jobs chan int` with **capacity `DefaultQueueCapacity = 10`**.
-- **When the queue is full, submission is rejected immediately** with `ErrQueueFull` (non-blocking `select` with `default`). The analysis stays `Pending`, is not marked as processing, and can be submitted again later. No extra goroutines are spawned to bypass the limit.
+- Handlers **never** call the processor. `POST /tasks` only validates the input and enqueues the work. Processing always happens in the existing worker pool from Checkpoint 2.
+- **Creation and enqueueing are atomic.** `SubmitNewAnalysis` reserves the ID, sends it to the queue with a non-blocking `select` and stores the task, all under `TaskManager.mu`. If the queue is full (`ErrQueueFull` → `503` + `Retry-After`) or the pool is stopped (`ErrPoolStopped` → `503`), **nothing is stored**, so rejected requests leave no garbage tasks.
+- A worker can receive the ID before the handler unlocks. It needs `m.mu` to claim the task, so it always sees the stored `Queued` task.
+- `net/http` runs each request in its own goroutine. Concurrency safety comes from the Checkpoint 2 design: one `RWMutex` protects all shared data, getters return deep copies, and every check-and-change step runs in one critical section.
+- The Checkpoint 2 API (`CreateAnalysis` → `SubmitAnalysis`) is unchanged and is still used by the console menu.
 
 ## Analysis lifecycle
 
 ```text
 Pending ──SubmitAnalysis──► Queued ──worker──► Processing ──► Completed
-                                                    └──────► Failed
-
-Pending ──ProcessAnalysis (synchronous, Checkpoint 1)──► Processing ──► Completed / Failed
+   │                          │                    ├────────► Failed     (processor error)
+   │                          │                    ├────────► TimedOut   (processing deadline expired)
+   │                          │                    └────────► Canceled   (cancel request / forced shutdown)
+   └──────────────────────────┴──── cancel / forced shutdown ──► Canceled
 ```
 
-| State | Meaning |
-|---|---|
-| `Pending` | created, not submitted (also after a rejected submission) |
-| `Queued` | accepted into the queue, waiting for a worker |
-| `Processing` | a worker is calculating it |
-| `Completed` | result stored |
-| `Failed` | the processor returned an error; `Error` is set, no result |
+`Completed`, `Failed`, `TimedOut` and `Canceled` are final. Only `Completed` has a result. Each task has a `done` channel that is closed exactly once, by whoever moves it into a final state. That can be the worker, `CancelAnalysis` for a waiting task, or `claim` during a forced shutdown.
 
-Allowed transitions are only the arrows above. Rules:
+## Cancellation and timeouts
 
-- Only a `Pending` analysis can be submitted. Submitting a `Queued`, `Processing`, `Completed` or `Failed` analysis returns `ErrInvalidState`. Retries are not supported.
-- A worker processes only a `Queued` analysis; `ProcessAnalysis` processes only a `Pending` one. Both move it to `Processing` with one atomic check-and-set under the lock, so **one analysis can never be processed by two goroutines**.
-- `WaitAnalysis` on a `Pending` (never submitted) analysis returns an error instead of waiting forever.
+Every analysis runs with its own context, created by the worker in `claim`:
 
-## Synchronization of shared data
+```text
+pool context  (context.Background, canceled only by a forced shutdown)
+  └─ WithCancelCause   → POST /tasks/{id}/cancel cancels this one task (cause: "canceled by user")
+       └─ WithTimeout  → processing deadline (timeout_ms or -task-timeout)
+```
 
-**Shared data:** the `todos` and `analyses` maps, the ID counters, and the fields of stored `*Todo` and `*AnalysisTask` objects (`Status`, `Result`, `Error`). The CLI goroutine and all worker goroutines use them at the same time.
+- **The HTTP request context is not used for processing.** The task context comes from the pool. A finished request or a disconnected client never cancels an accepted task. This is tested in `TestHTTPRequestContextDoesNotCancelTask`.
+- **`Processor.Process(ctx, input)`** checks `ctx` before each item and while it waits in `StepDelay` (`select` on `ctx.Done()`). It returns `ctx.Err()` promptly, so a canceled task frees its worker. No goroutine is left behind.
+- **Timeout:** if the deadline expires, the task becomes `TimedOut` with an error message and **no result**.
+- **Cancel:**
+  - a `Pending` or `Queued` task becomes `Canceled` immediately (`200`). Its ID stays in the channel, but the worker's `claim` sees `Canceled` and skips it, so it is never processed.
+  - for a `Processing` task the cancel function is called (`202`). The worker then stores `Canceled`.
+  - a task that is already final returns `409`.
+- **A late result is not trusted.** `finish` checks `ctx.Err()` **before** it looks at the processor's result. If the context was canceled or timed out, the task is never marked `Completed`, even if the processor still returned data. `context.Cause` tells timeout (`DeadlineExceeded` → `TimedOut`) apart from cancellation (`Canceled`).
+- **Long polling** (`GET /tasks/{id}?wait=…`) uses `context.WithTimeout(r.Context(), wait)`. The wait ends when the timeout expires, when the client disconnects, or when shutdown begins (`context.AfterFunc`). Cancelling a **wait** never affects the task itself (`WaitAnalysisContext`).
+- Resources are freed: `release()` stops the timer and the contexts after every analysis, and `cancel` is removed from the task in `finish`.
 
-- **One `sync.RWMutex` in `TaskManager`** protects all of it. Writes (`AddTask`, state changes, storing results) use `Lock`; reads (`GetAnalysis`, `ListTasks`, …) use `RLock`, so readers can run in parallel.
-- Protecting the map is not enough by itself: the **fields of objects inside the map** are also changed only under the same lock.
-- **Getters return copies** (including a copy of `Input` and `Result`), so callers never share memory with objects that a worker may update later.
-- **Operations that must be atomic are done in one critical section:** "check state → put into queue → set `Queued`" in `SubmitAnalysis`, and "check state → set `Processing`" in `claim`. They are never split into a separate read and write.
-- **No lock is held during the calculation.** A worker takes the lock to claim the task, releases it, runs `Processor.Process` on the immutable `Input` snapshot, then takes the lock again to store the result. Other analyses and all reads keep working meanwhile.
-- **Deadlock prevention:** the lock order is always `TaskManager.mu → workerPool.mu`. `Shutdown` and `WaitAnalysis` release `TaskManager.mu` before waiting, because workers need that lock to finish their tasks.
+## Graceful shutdown
 
-## Shutdown
+`serve` uses `signal.NotifyContext` (Ctrl+C / SIGTERM). When that context is canceled, `runServer` runs the following steps under **one deadline** (`-shutdown-timeout`):
 
-`Shutdown()`:
+1. **Stop accepting tasks:** `Server.BeginShutdown()` makes `POST /tasks` return `503` and ends open long polls. `TaskManager.StopAccepting()` closes the queue: every later submission fails with `ErrPoolStopped`.
+2. **Stop the HTTP server:** `http.Server.Shutdown(ctx)` stops listening and waits for in-flight requests. If the deadline expires, `Close()` drops the remaining connections.
+3. **Finish accepted tasks:** `TaskManager.ShutdownContext(ctx)`. Workers keep reading the closed channel until it is **empty** (`for id := range jobs`), so every accepted task is processed. The call then waits until all workers have exited (`WaitGroup` → `done` channel).
+4. **Deadline expired:** the pool context is canceled with cause `ErrShutdownTimeout`. Running tasks stop and become `Canceled`, and queued tasks become `Canceled` without being processed. The function waits at most 2 more seconds for the workers and returns an error that wraps `ErrShutdownTimeout`. `serve` prints it and exits with code 1. Completion of all tasks is not guaranteed in this case, but no task is falsely marked `Completed`.
 
-1. marks the pool as stopped and **closes `jobs`** under `workerPool.mu`;
-2. workers keep reading until the channel is **closed and empty**, so **every accepted analysis is finished**;
-3. waits for all workers with a `sync.WaitGroup` and returns only after they have exited.
+Why it is safe:
 
-- **Channel ownership:** the pool creates `jobs` and is the only one that closes it, exactly once. Each analysis's `done` channel is closed exactly once by the goroutine that finished it.
-- **No "send on closed channel":** `trySubmit` checks `stopped` and sends under the same mutex that `shutdown` uses before closing. A send therefore happens either before the close (accepted) or sees `stopped` (rejected with `ErrPoolStopped`).
-- **After shutdown** every submission returns `ErrPoolStopped`, and the analysis stays `Pending`.
-- **Calling `Shutdown` more than once is safe:** later calls do nothing except wait for the workers.
-- A stopped pool cannot be started again (`ErrPoolStarted`). Context cancellation is not used (out of scope for Checkpoint 2).
+- **No send on a closed channel:** `trySubmit` checks `stopped` and sends under the same mutex that `stopAccepting` uses before it closes `jobs`. `jobs` is closed exactly once, by the pool.
+- **No deadlock:** the lock order is always `TaskManager.mu → workerPool.mu`. Nobody waits for workers while holding `TaskManager.mu`, because workers need it to finish.
+- **No leaked goroutines:** the `Serve` goroutine writes into a buffered channel, and `runServer` waits for it. Workers exit when the channel is drained. The helper goroutine that closes `done` exits after the workers.
+- Calling `Shutdown` / `ShutdownContext` more than once, or concurrently, is safe.
+
+Example log:
+
+```text
+[sis] listening on http://127.0.0.1:8080
+[sis] shutdown started (context canceled): new tasks are rejected, deadline 10s
+[sis] http server stopped, waiting for accepted tasks
+[sis] all accepted tasks finished, workers stopped
+```
 
 ## Tests
 
-`main_test.go` keeps all Checkpoint 1 tests. `concurrency_test.go` adds:
+```bash
+gofmt -l .             # must print nothing
+go vet ./...
+go test ./...
+go test -race ./...    # on Windows the race detector needs cgo and gcc (e.g. MSYS2/MinGW)
+go test -race -count=20 ./...   # repeat to check that the tests are stable
+```
 
-| Requirement | Test |
-|---|---|
-| pool startup | `TestStartWorkers` |
-| asynchronous submission | `TestSubmitReturnsWithoutWaiting` |
-| many tasks, correct results and states | `TestProcessManyTasksWithCorrectResults` |
-| real overlap of two tasks, reads during processing | `TestTwoTasksAreProcessedConcurrently` |
-| concurrency limited by worker count | `TestWorkerCountLimitsConcurrency` |
-| invalid and duplicate submissions | `TestInvalidAndDuplicateSubmissions`, `TestFailedProcessing`, `TestWaitForPendingAnalysisIsRejected` |
-| full queue | `TestFullQueueIsRejected` |
-| concurrent access to shared data | `TestConcurrentAccessToSharedData` |
-| workers terminate, accepted tasks not lost | `TestShutdownFinishesAcceptedTasksAndStopsWorkers` |
-| rejection after shutdown, double shutdown | `TestSubmitAfterShutdownIsRejected` |
-| submit racing with shutdown (no panic, no lost tasks) | `TestConcurrentSubmitAndShutdown` |
+Checkpoint 1 and 2 tests are kept (`main_test.go`, `concurrency_test.go`). The only change is that the test processors now take a `context.Context`. Checkpoint 3 tests:
 
-The tests do **not** use `time.Sleep` for timing. A test `blockingProcessor` reports on a channel when processing starts and waits until the test releases it. That makes it possible to prove that two analyses are processed at the same time and to fill the queue deterministically. `time.After` is used only as a safety timeout, so a bug makes a test fail instead of hang.
+| # | Requirement | Test |
+|---|---|---|
+| 1 | successful creation through HTTP | `TestHTTPCreateTask`, `TestHTTPCreateTaskFromSavedTodos` |
+| 2 | invalid input and malformed JSON | `TestHTTPCreateTaskInvalidInput` (12 cases, also checks that nothing is stored) |
+| 3 | retrieval of an existing task | `TestHTTPGetTask` |
+| 4 | nonexistent task | `TestHTTPGetMissingTask` |
+| 5 | status codes and response data | checked in all HTTP tests (codes, `Content-Type`, `Location`, `Retry-After`, JSON fields) |
+| 6 | HTTP + asynchronous processing | `TestHTTPProcessingIsAsynchronous`, `TestHTTPRequestContextDoesNotCancelTask` |
+| 7 | concurrent HTTP requests | `TestHTTPConcurrentRequests` (100 POST + 100 GET in parallel, unique IDs, each result in its own task) |
+| 8 | full queue | `TestHTTPFullQueue` |
+| 9 | cancellation | `TestCancelRunningAndQueuedTasks`, `TestCancelPendingAnalysis`, `TestWaitAnalysisContextCancellation`, `TestProgressProcessorRespectsContext` |
+| 10 | timeouts | `TestProcessingTimeoutViaHTTP`, `TestLateResultAfterTimeoutIsNotCompleted`, `TestSynchronousProcessingTimeout` |
+| 11 | graceful shutdown, worker termination | `TestGracefulShutdownFinishesAcceptedTasks` (real TCP server + `runServer`), `TestShutdownTimeoutCancelsUnfinishedTasks`, `TestRunServerReportsShutdownTimeout` |
+| 12 | rejection after shutdown begins | `TestHTTPRejectsSubmissionsAfterShutdownBegins`, `TestGracefulShutdownFinishesAcceptedTasks` |
+
+The tests do **not** use `time.Sleep` for synchronization:
+
+- `blockingProcessor` reports on a channel when processing starts. It then waits until the test releases it, or until its context is done.
+- `TestGracefulShutdownFinishesAcceptedTasks` waits for a specific log line of `runServer` ("new tasks are rejected"). This tells the test exactly when shutdown has begun.
+- `time.After` is used only as a safety timeout, so a bug makes a test fail instead of hang. Short real timeouts (20–100 ms) are used only where the timeout itself is the behaviour under test.
